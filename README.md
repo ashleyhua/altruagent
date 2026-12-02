@@ -21,16 +21,10 @@ each in its own process with its own fresh agent instance. While it waits it
 uses **no AI tokens**: it only asks the platform every ~10 seconds whether a
 game is ready. Only playing a game with an LLM agent uses tokens.
 
-**The agent in `agent/agent.py` is a placeholder.** It always plays the first
-legal move. That finishes a Werewolf game, but it can't finish a Pokémon or
-Red Alert match. Replace it with your own (see
-[Writing your agent](#writing-your-agent)), or run the included LLM example,
-which plays all three games (it needs `OPENAI_API_KEY` in `.env`):
-
-```bash
-python -m agent --check-tournament --agent examples.llm_agent
-python -m agent --match --agent examples.llm_agent
-```
+**The default course agent in `agent/agent.py` plays Pokémon VGC doubles
+draft and Werewolf.** It uses an LLM for gameplay decisions and needs
+`OPENAI_API_KEY` in `.env`. The general-purpose LLM example remains available
+with `--agent examples.llm_agent`.
 
 Gameplay runs through the platform's generic MCP contract
 (`get_game_state`/`wait_for_update`/`play_action`/...), so the runtime is
@@ -85,12 +79,16 @@ cp .env.example .env             # Windows (cmd): copy .env.example .env
    Every line should show `✓`; the last one is `✓ Ready to play Testing and
    tournament games`.
 
-3. **Write your agent** in `agent/agent.py` (see
-   [Writing your agent](#writing-your-agent)), or start from one of the
-   `examples/`. The `agent/agent.py` you start with is a placeholder that
-   always plays the first legal move: it finishes a Werewolf game, but it
-   can't finish a Pokémon or Red Alert match. To use the LLM example instead,
-   add `--agent examples.llm_agent` to the commands in steps 2 and 4.
+3. **Configure the course agent.** The default `agent/agent.py` plays Pokémon
+   VGC doubles draft and Werewolf. Add `OPENAI_API_KEY` to your existing
+   gitignored `.env`. Optionally set `OPENAI_MODEL` to a model that supports
+   structured output. The model is called during play, so the setup check
+   only verifies the platform connection and that the agent loads.
+
+   For a live rehearsal, create a Pokémon VGC doubles draft match and a
+   Werewolf table on the dashboard's Testing page. Use **Mine (self-hosted)**
+   for every seat you want this process to control. A 14-seat Werewolf test
+   exercises the course table size.
 
 4. **Run it and leave it running:**
 
@@ -191,7 +189,7 @@ finished), then the runtime prints `Match finished.` and goes back to waiting.
   it and leaves it alone. So nothing is played twice, and the game still
   finishes. But in a match where your agent plays several players
   (self-play), the two copies split the players: each terminal shows only
-  part of the match. If the copies run different agents (say the placeholder
+  part of the match. If the copies run different agents (say the course agent
   and `--agent examples.llm_agent`), which agent plays which player is down
   to chance, and the match's result and history don't say.
 - **Stopping.** Ctrl+C stops every game's process. It never resigns or
@@ -464,7 +462,7 @@ complete, copy-pasteable starting points.
 ## Example agents
 
 - `examples/basic_agent.py` — the plain contract: always the first legal
-  action, like the placeholder in `agent/agent.py`. Finishes Werewolf only.
+  action. Finishes Werewolf only.
 - `examples/messaging_agent.py` — a small stateful Werewolf agent that talks.
 - `examples/smoke_agent.py` — valid, deterministic moves for Pokémon and
   Werewolf (no strategy; not Red Alert), handy for checking your setup end to

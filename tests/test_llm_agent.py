@@ -48,7 +48,7 @@ class FakeProvider:
         self.answers = list(answers)
         self.calls: list[dict] = []
 
-    def complete_structured(self, messages, schema_name, schema):
+    def complete_structured(self, messages, schema_name, schema, *, timeout=None):
         self.calls.append({"messages": [dict(m) for m in messages], "schema_name": schema_name, "schema": schema})
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
@@ -961,3 +961,629 @@ def test_the_real_openai_provider_is_given_the_pokemon_timeout():
 
     assert seen[0] <= llm_agent.POKEMON_REQUEST_SECONDS
     assert seen[1] == providers.REQUEST_TIMEOUT_SECONDS
+
+
+def test_default_course_agent_plays_pokemon_draft_preview_and_doubles(monkeypatch):
+    from agent import agent as project
+
+    provider = FakeProvider(
+        _answer(action_id="draft_pick:b"),
+        _answer(bring=ROSTER[1:5], leads=ROSTER[2:4], reasoning_summary="Private lineup plan"),
+        _answer(slot_0={"option": 0, "target": 2}, slot_1={"option": 0, "target": None}),
+    )
+    monkeypatch.setattr(project, "provider_from_env", lambda: provider)
+    player = project.create_agent()
+    draft = _state(
+        *_draft("a", "b"),
+        phase="draft",
+        observation={
+            "current_seat": "a",
+            "rosters": {"a": [], "opponent": []},
+            "available_cards": [{"card_id": "b", "species": "Rillaboom", "moves": ["Fake Out"]}],
+        },
+    )
+    assert player.choose_action(draft, POKEMON).action.action_id == "draft_pick:b"
+    assert any("Fake Out" in card[4] for card in provider.prompt()["legal_cards_ranked"])
+    assert "Play VGC doubles" in provider.calls[0]["messages"][0]["content"]
+
+    preview = player.choose_action(_state(_lineup(), phase="team_preview"), POKEMON)
+    assert preview.action["leads"] == ROSTER[2:4]
+    assert preview.reasoning_summary is None
+    turn = player.choose_action(_state(_doubles([_move("fakeout", [1, 2])], [PASS])), POKEMON)
+    assert turn.action["slot_0"]["target"] == 2
+    assert turn.action["slot_1"] == {"type": "pass"}
+
+
+def test_default_course_agent_carries_werewolf_chat_to_vote(monkeypatch):
+    from agent import agent as project
+
+    provider = FakeProvider(
+        {"decision": "send", "message": "Who can corroborate Player7's claim?", "recipient": None},
+        _answer(action_id="7", reasoning_summary="Private seer result"),
+    )
+    monkeypatch.setattr(project, "provider_from_env", lambda: provider)
+    player = project.create_agent()
+    roster = [{"name": f"Player{seat}", "position": seat} for seat in range(14)]
+    discussion = GameState.from_mcp_state({
+        **_ww_raw(phase="messaging", messages=[(1, 3, "Player7 claimed seer.")]),
+        "players": roster,
+    })
+    assert player.choose_message(discussion, WEREWOLF).content == "Who can corroborate Player7's claim?"
+
+    actions = _ww_actions(("3", "Vote to eliminate Player3"), ("7", "Vote to eliminate Player7"), ("14", "Abstain"))
+    vote = GameState.from_mcp_state({**_ww_raw(*actions), "players": roster})
+    decision = player.choose_action(vote, WEREWOLF)
+    assert decision.action.action_id == "7"
+    assert decision.reasoning_summary is None
+    assert provider.prompt(1)["recent_messages"][0]["text"] == "Player7 claimed seer."
+    assert "three wolves" in provider.calls[1]["messages"][0]["content"]
+
+
+def test_course_draft_clock_fallback_adds_missing_speed_control():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider()
+    agent = TournamentAgent(provider)
+    state = _state(
+        *_draft("a", "b"), phase="draft",
+        observation={
+            "current_seat": "p1",
+            "decision_deadline_at": "2000-01-01T00:00:00Z",
+            "rosters": {"p1": [{"species": "Rillaboom", "moves": ["Wood Hammer"]}]},
+            "available_cards": [
+                {"card_id": "a", "species": "Leafeon", "moves": ["Protect", "Leaf Blade"]},
+                {"card_id": "b", "species": "Tornadus", "moves": ["Tailwind", "Bleakwind Storm"], "ability": "Prankster"},
+            ],
+        },
+    )
+    assert agent.choose_action(state, POKEMON).action.action_id == "draft_pick:b"
+    assert not provider.calls
+
+
+def test_course_preview_fallback_brings_a_counter_to_opposing_type():
+    from agent.agent import TournamentAgent
+
+    agent = TournamentAgent(FakeProvider())
+    state = _state(
+        _lineup(), phase="team_preview",
+        observation={
+            "clock": {"decision_seconds_left": 4},
+            "your_roster": [{"species": name, "types": ["normal"]} for name in ROSTER[:-1]]
+            + [{"species": ROSTER[-1], "types": ["fairy"]}],
+            "opponent_roster": [{"species": "Roaring Moon", "types": ["dragon", "dark"]}],
+        },
+    )
+    action = agent.choose_action(state, POKEMON).action
+    assert len(set(action["bring"])) == 4 and set(action["leads"]) <= set(action["bring"])
+    assert ROSTER[-1] in action["leads"]
+
+
+def test_course_pokemon_fallback_uses_a_joint_ko_and_avoids_type_immunity():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider()
+    agent = TournamentAgent(provider)
+    electric = {**_move("thunderbolt", [1, 2]), "move_type": "electric", "category": "special"}
+    normal = {**_move("bodyslam", [1, 2]), "move_type": "normal"}
+    state = _state(
+        _doubles([electric], [normal]),
+        observation={
+            "clock": {"decision_seconds_left": 4, "bank_seconds_left": 10},
+            "active_pokemon": [{"types": ["electric"]}, {"types": ["normal"]}],
+            "opponent_active_pokemon": [
+                {"types": ["ground"], "current_hp_fraction": 1},
+                {"types": ["water"], "current_hp_fraction": 0.8},
+            ],
+        },
+    )
+    action = agent.choose_action(state, POKEMON).action
+    assert action["slot_0"]["target"] == action["slot_1"]["target"] == 2
+    assert not provider.calls
+
+
+def test_course_pokemon_fallback_avoids_damaging_its_partner_with_spread():
+    from agent.agent import TournamentAgent
+
+    agent = TournamentAgent(FakeProvider())
+    quake = {**_move("earthquake", [0]), "move_type": "ground", "base_power": 100}
+    single = {**_move("highhorsepower", [1]), "move_type": "ground", "base_power": 95}
+    state = _state(
+        _doubles([quake, single], [_move("tailwind", []) | {"base_power": 0}]),
+        observation={
+            "clock": {"decision_seconds_left": 4},
+            "active_pokemon": [{"types": ["ground"]}, {"types": ["steel", "electric"]}],
+            "opponent_active_pokemon": [{"types": ["steel"]}, {"types": ["flying"]}],
+        },
+    )
+    assert agent.choose_action(state, POKEMON).action["slot_0"]["move_id"] == "highhorsepower"
+
+
+def _course_werewolf(phase, role, *, day=1, messages=(), actions=(), discussion=False, **game_fields):
+    names = [f"Contestant {seat} (Pilot)" for seat in range(14)]
+    return GameState.from_mcp_state({
+        **_ww_raw(*actions, phase="messaging" if discussion else "moving", messages=messages),
+        "observation": role,
+        "your_position": 2,
+        "players": [{"name": name, "position": seat} for seat, name in enumerate(names)],
+        "messaging_seconds_left": 100 if discussion else None,
+        "game_state": {"phase": phase, "day": day, "alive": names, **game_fields},
+    })
+
+
+def test_course_seer_retry_cannot_repeat_an_investigation():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(_answer(action_id="7"), _answer(action_id="12"))
+    agent = TournamentAgent(provider)
+    state = _course_werewolf(
+        "night_seer", "Your role: SEER\nYour investigations: Player7 is villager",
+        actions=_ww_actions(("7", "Investigate Player7"), ("12", "Investigate Player12")),
+    )
+    assert agent.choose_action(state, WEREWOLF).action.action_id == "12"
+    assert provider.calls[0]["schema"]["properties"]["action_id"]["enum"] == ["12"]
+
+
+def test_course_werewolf_fallback_targets_confirmed_wolf_and_keeps_seat_7_legal():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(_answer(action_id="14"), _answer(action_id="3"))
+    agent = TournamentAgent(provider)
+    state = _course_werewolf(
+        "day_vote", "Your role: SEER\nYour investigations: Player3 is villager, Player7 is wolf",
+        actions=_ww_actions(("3", "Vote to eliminate Player3"), ("7", "Vote to eliminate Player7"), ("14", "Abstain")),
+    )
+    assert agent.choose_action(state, WEREWOLF).action.action_id == "7"
+    assert provider.calls[0]["schema"]["properties"]["action_id"]["enum"] == ["7"]
+
+
+def test_course_wolf_coordination_survives_the_transition_from_day_one_to_night_two():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider({"decision": "end", "message": "", "recipient": None})
+    agent = TournamentAgent(provider)
+    role = "Your role: WOLF\nYour fellow wolves: Player0, Player5"
+    discussion = _course_werewolf(
+        "day_vote", role, discussion=True,
+        messages=[
+            (1, 0, "Night target after Day 1: Player10.", [2]),
+            (2, 9, "Night target after Day 1: Player11.", [2]),
+            (3, 0, "Night target after Day 1: Player1.", []),
+        ],
+    )
+    assert agent.choose_message(discussion, WEREWOLF) is TERMINATE_MESSAGING
+    night = _course_werewolf(
+        "night_wolf", role, day=2,
+        actions=_ww_actions(("1", "Kill Player1"), ("10", "Kill Player10"), ("11", "Kill Player11")),
+    )
+    assert agent.choose_action(night, WEREWOLF).action.action_id == "10"
+    assert len(provider.calls) == 1
+
+
+def test_course_wolf_coordinator_contacts_each_living_ally_individually():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider({"decision": "end", "message": "", "recipient": None})
+    agent = TournamentAgent(provider)
+    discussion = _course_werewolf(
+        "day_vote", "Your role: WOLF\nYour fellow wolves: Player4, Player9", discussion=True,
+        messages=[(1, 11, "I am the seer. I checked Player4 and got wolf.")],
+    )
+    first = agent.choose_message(discussion, WEREWOLF)
+    second = agent.choose_message(discussion, WEREWOLF)
+    assert (first.recipients, second.recipients) == ([4], [9])
+    assert first.content == second.content
+    assert first.content.startswith("Night target after Day 1: Player11. Backup: Player")
+    assert agent.choose_message(discussion, WEREWOLF) is TERMINATE_MESSAGING
+
+
+def test_course_villager_counts_each_players_chat_vote_at_most_once():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider({"decision": "end", "message": "", "recipient": None}, _answer(action_id="7"))
+    agent = TournamentAgent(provider)
+    discussion = _course_werewolf(
+        "day_vote", "Your role: VILLAGER", discussion=True,
+        messages=[(1, 8, "I vote Player3."), (2, 8, "I vote Player7."), (3, 8, "Vote Player7.")],
+    )
+    agent.choose_message(discussion, WEREWOLF)
+    vote = _course_werewolf(
+        "day_vote", "Your role: VILLAGER",
+        actions=_ww_actions(("3", "Vote to eliminate Player3"), ("7", "Vote to eliminate Player7"), ("14", "Abstain")),
+        dead=[{"day": 1, "player": "Contestant 9 (Pilot)", "role": "wolf", "cause": "vote"}],
+        vote_history=[{"day": 1, "eliminated": "Contestant 9 (Pilot)", "votes": {"Contestant 3 (Pilot)": "Contestant 9 (Pilot)"}}],
+    )
+    assert agent.choose_action(vote, WEREWOLF).action.action_id == "7"
+    evidence = provider.prompt(1)["table_evidence"]
+    assert evidence["current_public_vote_hints"] == {"8": 7}
+    assert evidence["vote_based_suspicion"]["3"] < evidence["vote_based_suspicion"]["7"]
+
+
+def test_course_seer_can_reveal_a_confirmed_wolf_when_a_misvote_would_lose():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(
+        {"decision": "end", "message": "", "recipient": None},
+        {"decision": "end", "message": "", "recipient": None},
+    )
+    agent = TournamentAgent(provider)
+    state = _course_werewolf(
+        "day_vote", "Your role: SEER\nYour investigations: Player7 is wolf, Player8 is villager",
+        day=3, discussion=True, alive=[f"Contestant {i} (Pilot)" for i in (0, 2, 3, 4, 5, 6, 7, 8)],
+    )
+    message = agent.choose_message(state, WEREWOLF)
+    assert message.content == "I am the seer. I checked Player7 and got wolf. Vote Player7."
+    assert message.recipients == []
+    assert agent.choose_message(state, WEREWOLF) is TERMINATE_MESSAGING
+
+
+def test_course_battle_filters_friendly_taunt_and_constrains_forced_slot():
+    from agent.agent import TournamentAgent
+
+    slot0 = {"option": 0, "target": None}
+    provider = FakeProvider(
+        _answer(slot_0=slot0, slot_1={"option": 0, "target": -1}),
+        _answer(slot_0=slot0, slot_1={"option": 0, "target": 2}, reasoning_summary="I taunted an ally."),
+    )
+    logs = []
+    player = TournamentAgent(provider, log=logs.append)
+    taunt = {**_named_move("taunt", [
+        {"target": -1, "side": "ally", "species": "Iron Hands"},
+        {"target": 1, "side": "opponent", "species": "Tornadus"},
+        {"target": 2, "side": "opponent", "species": "Great Tusk"},
+    ]), "base_power": 0, "category": "status"}
+    state = _state(_doubles([PASS], [taunt]), observation={"turn": 5})
+    decision = player.choose_action(state, POKEMON)
+    assert decision.action["slot_0"] == {"type": "pass"}
+    assert decision.action["slot_1"] == {"type": "move", "move_id": "taunt", "target": 2}
+    schema = provider.calls[0]["schema"]["properties"]["slot_0"]["properties"]["option"]
+    assert schema["enum"] == [0]
+    options = provider.prompt()["slots"][1]["options"]
+    assert [entry["target"] for entry in options[0]["targets"]] == [1, 2]
+    assert decision.reasoning_summary is None
+    assert any('turn=5' in line and '"target": 2' in line for line in logs)
+    assert all("I taunted an ally" not in line for line in logs)
+
+
+def test_course_battle_preserves_helpful_ally_target_and_skips_model_for_only_play():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider()
+    player = TournamentAgent(provider)
+    helping_hand = {**_move("helpinghand", [-2]), "base_power": 0, "category": "status"}
+    fake_out = {**_move("fakeout", [1, 2]), "base_power": 40}
+    state = _state(
+        _doubles([helping_hand], [fake_out]),
+        observation={
+            "turn": 1,
+            "opponent_active_pokemon": [{"types": ["ghost", "dark"]}, {"types": ["grass"]}],
+        },
+    )
+    decision = player.choose_action(state, POKEMON)
+    assert decision.action["slot_0"]["target"] == -2
+    assert decision.action["slot_1"]["target"] == 2
+    assert provider.calls == []
+
+
+def test_course_doubles_skips_active_reflect_but_allows_reversing_trick_room():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(
+        _answer(slot_0={"option": 0, "target": 0}, slot_1={"option": 0, "target": 0}),
+        _answer(slot_0={"option": 1, "target": 0}, slot_1={"option": 0, "target": 0}),
+    )
+    player = TournamentAgent(provider)
+    state = _state(
+        _doubles(
+            [_move("reflect", [0]), _move("lightscreen", [0]), _move("dazzlinggleam", [0])],
+            [_move("trickroom", [0])],
+        ),
+        observation={"turn": 4, "side_conditions": {"REFLECT": 3}, "fields": [{"name": "Trick Room"}]},
+    )
+    decision = player.choose_action(state, POKEMON)
+    assert decision.action["slot_0"]["move_id"] == "lightscreen"
+    assert decision.action["slot_1"]["move_id"] == "trickroom"
+    assert provider.prompt()["current_side_conditions"] == ["reflect"]
+    assert provider.prompt()["trick_room_active"] is True
+    schema = provider.calls[0]["schema"]["properties"]["slot_0"]["properties"]["option"]
+    assert schema["enum"] == [1, 2]
+
+
+def test_course_lineup_prefers_two_attackers_when_many_sets_are_support():
+    from agent.agent import TournamentAgent
+
+    agent = TournamentAgent(FakeProvider())
+    supports = [
+        {"species": name, "moves": ["Reflect", "Light Screen", "Taunt", "Protect"]}
+        for name in ROSTER[:4]
+    ]
+    attackers = [
+        {"species": ROSTER[4], "moves": ["Extreme Speed", "Dragon Claw"]},
+        {"species": ROSTER[5], "moves": ["Headlong Rush", "Heavy Slam"]},
+    ]
+    state = _state(
+        _lineup(), phase="team_preview",
+        observation={"clock": {"decision_seconds_left": 4}, "your_roster": supports + attackers},
+    )
+    lineup = agent.choose_action(state, POKEMON).action
+    assert set(ROSTER[4:]) <= set(lineup["bring"])
+    assert set(ROSTER[4:]) & set(lineup["leads"])
+
+
+def test_course_preview_falls_back_on_nested_species_and_nonobject_model_answers():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(
+        _answer(bring=[{}, *ROSTER[1:4]], leads=ROSTER[1:3]),
+        ["not an object"],
+    )
+    player = TournamentAgent(provider)
+    result = player.choose_action(_state(_lineup(), phase="team_preview"), POKEMON)
+    assert result.action == {"type": "select_lineup", "bring": ROSTER[:4], "leads": ROSTER[:2]}
+    assert len(provider.calls) == 2
+
+
+def test_course_doubles_avoids_already_fainted_targets_and_rejects_float_positions():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(
+        _answer(slot_0={"option": 0, "target": 2.0}, slot_1={"option": 0, "target": None}),
+        _answer(slot_0={"option": 0, "target": 2}, slot_1={"option": 0, "target": None}),
+    )
+    player = TournamentAgent(provider)
+    state = _state(
+        _doubles([_move("moonblast", [1, 2]), _move("shadowball", [1, 2])], [PASS]),
+        observation={"opponent_active_pokemon": [{"fainted": True}, {"fainted": False}]},
+    )
+    result = player.choose_action(state, POKEMON)
+    assert result.action["slot_0"]["target"] == 2
+    assert len(provider.calls) == 2
+    assert provider.prompt()["slots"][0]["options"][0]["targets"] == [2]
+
+
+def test_course_village_chat_retries_private_and_keeps_chat_through_terminate_events():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(
+        {"decision": "send", "message": "Please explain.", "recipient": 7},
+        {"decision": "send", "message": "Please explain.", "recipient": None},
+        _answer(action_id=["7"]),
+        _answer(action_id="7"),
+    )
+    player = TournamentAgent(provider)
+    discussion = _course_werewolf(
+        "day_vote", "Your role: VILLAGER", discussion=True, messages=[(1, 7, "I vote Player3.")],
+    )
+    for seq in range(2, 42):
+        discussion.new_messages.append(type(discussion.new_messages[0]).from_dict(
+            {"seq": seq, "sender": seq % 14, "type": "terminate"}
+        ))
+    assert player.choose_message(discussion, WEREWOLF).recipients == []
+    recipient = provider.calls[0]["schema"]["properties"]["recipient"]
+    assert recipient["enum"] == [None]
+    vote = _course_werewolf(
+        "day_vote", "Your role: VILLAGER",
+        actions=_ww_actions(("7", "Vote to eliminate Player7"), ("14", "Abstain")),
+    )
+    assert player.choose_action(vote, WEREWOLF).action.action_id == "7"
+    assert provider.prompt(2)["recent_messages"] == [
+        {"from": "Player7", "to": "everyone", "text": "I vote Player3."},
+    ]
+
+
+def test_course_werewolf_first_discussion_retries_invented_voting_record():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(
+        {"decision": "send", "message": "I suspect Player4 based on past votes.", "recipient": None},
+        {"decision": "send", "message": "Player4, what would change your mind about Player3?", "recipient": None},
+        _answer(action_id="4"),
+    )
+    logs = []
+    player = TournamentAgent(provider, log=logs.append)
+    discussion = _course_werewolf("day_vote", "Your role: VILLAGER", discussion=True)
+    assert player.choose_message(discussion, WEREWOLF).content.startswith("Player4,")
+    vote = _course_werewolf("day_vote", "Your role: VILLAGER",
+                            actions=_ww_actions(("4", "Vote to eliminate Player4")))
+    assert player.choose_action(vote, WEREWOLF).action.action_id == "4"
+    assert provider.prompt()["table_evidence"]["resolved_vote_rounds"] == 0
+    assert any("[werewolf seat=" in line and "discussion match=s] to everyone" in line for line in logs)
+    assert any("phase=day_vote match=s] selected 4" in line for line in logs)
+
+
+def test_course_werewolf_discussion_rejects_vote_for_eliminated_player():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(
+        {"decision": "send", "message": "Should we focus our vote on Player0?", "recipient": None},
+        {"decision": "send", "message": "Player0 was eliminated yesterday. I plan to vote Player7.", "recipient": None},
+    )
+    player = TournamentAgent(provider)
+    state = _course_werewolf(
+        "day_vote", "Your role: VILLAGER", day=2, discussion=True,
+        alive=[f"Contestant {i} (Pilot)" for i in range(1, 14)],
+        vote_history=[{"day": 1, "eliminated": "Contestant 0 (Pilot)", "votes": {}}],
+    )
+    assert player.choose_message(state, WEREWOLF).content.endswith("vote Player7.")
+    assert len(provider.calls) == 2
+
+
+def test_course_seer_keeps_an_unneeded_clean_day_one_check_private():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(
+        {"decision": "send", "message": "I've checked Player3 and they are a villager.", "recipient": None},
+        {"decision": "send", "message": "Player4, what has changed your mind so far?", "recipient": None},
+    )
+    player = TournamentAgent(provider)
+    state = _course_werewolf(
+        "day_vote", "Your role: SEER\nYour investigations: Player3 is villager",
+        discussion=True, messages=[(1, 5, "I plan to vote Player0.")],
+    )
+    assert player.choose_message(state, WEREWOLF).content.startswith("Player4,")
+    assert len(provider.calls) == 2
+
+
+def test_course_public_vote_targets_are_validated_and_rendered_by_agent():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(
+        {"decision": "send", "message": "Their claim is inconsistent.", "vote_target": 0, "recipient": None},
+        {"decision": "send", "message": "Their account changed after the tally.", "vote_target": 7, "recipient": None},
+    )
+    player = TournamentAgent(provider)
+    state = _course_werewolf(
+        "day_vote", "Your role: SEER\nYour investigations: Player8 is villager",
+        day=2, discussion=True, alive=[f"Contestant {i} (Pilot)" for i in range(1, 14)],
+    )
+    message = player.choose_message(state, WEREWOLF)
+    assert message.content == "I plan to vote Player7. Their account changed after the tally."
+    options = provider.calls[0]["schema"]["properties"]["vote_target"]["enum"]
+    assert None in options and 7 in options
+    assert not {0, 2, 8}.intersection(options)
+
+
+def test_course_wolves_agree_on_backup_after_daytime_elimination():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider({"decision": "end", "message": "", "recipient": None})
+    player = TournamentAgent(provider)
+    role = "Your role: WOLF\nYour fellow wolves: Player0, Player5"
+    discussion = _course_werewolf("day_vote", role, discussion=True, messages=[
+        (1, 0, "Night target after Day 1: Player10. Backup: Player11.", [2]),
+        (2, 0, "Night target after Day 1: Player12. Backup: Player13.", []),
+    ])
+    assert player.choose_message(discussion, WEREWOLF) is TERMINATE_MESSAGING
+    night = _course_werewolf(
+        "night_wolf", role, day=2, alive=[f"Contestant {i} (Pilot)" for i in range(14) if i != 10],
+        actions=_ww_actions(("1", "Kill Player1"), ("11", "Kill Player11"), ("13", "Kill Player13")),
+    )
+    assert player.choose_action(night, WEREWOLF).action.action_id == "11"
+    assert len(provider.calls) == 1
+
+
+def test_course_werewolf_keeps_valid_vote_when_chat_draft_mentions_a_conflicting_vote():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider({
+        "decision": "send", "vote_target": 7, "recipient": None,
+        "message": "I plan to vote Player8. Player7 changed their account after the tally.",
+    })
+    player = TournamentAgent(provider)
+    state = _course_werewolf(
+        "day_vote", "Your role: VILLAGER", day=2, discussion=True,
+        messages=[(1, 1, "I checked Player7 and confirmed they are a wolf.")],
+    )
+    assert player.choose_message(state, WEREWOLF).content == (
+        "I plan to vote Player7. Player7 changed their account after the tally."
+    )
+    assert provider.prompt()["table_evidence"]["unverified_public_check_reports"] == {"1": {"7": "wolf"}}
+    assert len(provider.calls) == 1
+
+
+def test_course_endgame_remembers_revealed_seer_report_and_prioritizes_its_living_target():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(
+        {"decision": "end", "message": "", "recipient": None},
+        _answer(action_id="14"),
+        _answer(action_id="14"),
+    )
+    player = TournamentAgent(provider)
+    discussion = _course_werewolf(
+        "day_vote", "Your role: VILLAGER", day=2, discussion=True,
+        messages=[(1, 3, "I checked Player5: villager."), (2, 6, "I checked Player5: wolf.")],
+    )
+    player.choose_message(discussion, WEREWOLF)
+    vote = _course_werewolf(
+        "day_vote", "Your role: VILLAGER", day=3,
+        alive=[f"Contestant {i} (Pilot)" for i in (2, 5, 6)], wolf_count=2,
+        dead=[
+            {"day": 2, "player": "Contestant 1 (Pilot)", "role": "wolf", "cause": "vote"},
+            {"day": 3, "player": "Contestant 3 (Pilot)", "role": "seer", "cause": "night_kill"},
+        ],
+        vote_history=[{"day": 2, "eliminated": "Contestant 1 (Pilot)", "votes": {
+            "Contestant 5 (Pilot)": "Contestant 1 (Pilot)",
+            "Contestant 6 (Pilot)": "Contestant 3 (Pilot)",
+        }}],
+        actions=_ww_actions(("5", "Vote to eliminate Player5"), ("6", "Vote to eliminate Player6"), ("14", "Abstain")),
+    )
+    assert player.choose_action(vote, WEREWOLF).action.action_id == "6"
+    evidence = provider.prompt(1)["table_evidence"]
+    assert evidence["earlier_reports_from_revealed_seers"] == {"3": {"5": "villager"}}
+    assert evidence["suggested_action_ids"][0] == "6"
+
+
+def test_course_endgame_announces_and_votes_against_player_who_backed_revealed_wolf():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider({"decision": "end", "message": "", "recipient": None})
+    player = TournamentAgent(provider)
+    previous = _course_werewolf(
+        "day_vote", "Your role: VILLAGER", day=2, discussion=True,
+        messages=[(1, 3, "I checked Player1: wolf.")],
+    )
+    player.choose_message(previous, WEREWOLF)
+
+    record = {
+        "alive": [f"Contestant {i} (Pilot)" for i in (2, 5, 6)],
+        "wolf_count": 2,
+        "dead": [
+            {"day": 2, "player": "Contestant 1 (Pilot)", "role": "wolf", "cause": "vote"},
+            {"day": 3, "player": "Contestant 3 (Pilot)", "role": "seer", "cause": "night_kill"},
+        ],
+        "vote_history": [{
+            "day": 2, "eliminated": "Contestant 1 (Pilot)", "votes": {
+                f"Contestant {voter} (Pilot)": f"Contestant {target} (Pilot)"
+                for voter, target in ((2, 1), (3, 1), (5, 1), (6, 3), (1, 3))
+            },
+        }],
+    }
+    day_three = _course_werewolf("day_vote", "Your role: VILLAGER", day=3, discussion=True, **record)
+    day_three.state_version += 1
+    assert player.choose_message(day_three, WEREWOLF).content.startswith("I plan to vote Player6.")
+    vote = _course_werewolf(
+        "day_vote", "Your role: VILLAGER", day=3,
+        actions=_ww_actions(("5", "Vote to eliminate Player5"), ("6", "Vote to eliminate Player6")),
+        **record,
+    )
+    assert player.choose_action(vote, WEREWOLF).action.action_id == "6"
+    assert len(provider.calls) == 1
+
+
+def test_course_endgame_does_not_use_report_made_after_the_wolf_was_voted_out():
+    from agent.werewolf import contested_wolf_votes
+
+    names = {"wolf": 1, "seer": 3, "town": 5, "other": 6}
+    history = [{"day": 2, "eliminated": "wolf", "votes": {
+        "seer": "wolf", "town": "wolf", "other": "seer",
+    }}]
+    assert contested_wolf_votes(history, names, {1: "wolf"}, {3: {1: "wolf"}}, {(3, 1, "wolf"): 3}) == []
+
+
+def test_course_village_parity_fallback_prefers_specific_wolf_report_over_chat_pile_on():
+    from agent.agent import TournamentAgent
+
+    provider = FakeProvider(
+        {"decision": "end", "message": "", "recipient": None},
+        _answer(action_id="14"),
+        _answer(action_id="14"),
+    )
+    player = TournamentAgent(provider)
+    record = {"alive": [f"Contestant {i} (Pilot)" for i in (1, 2, 4, 5, 6)], "wolf_count": 2}
+    discussion = _course_werewolf(
+        "day_vote", "Your role: VILLAGER", day=2, discussion=True,
+        messages=[
+            (1, 5, "I checked Player1: wolf."),
+            (2, 1, "I plan to vote Player5."),
+            (3, 4, "I plan to vote Player5."),
+        ], **record,
+    )
+    player.choose_message(discussion, WEREWOLF)
+    state = _course_werewolf(
+        "day_vote", "Your role: VILLAGER", day=2,
+        actions=_ww_actions(("1", "Vote to eliminate Player1"), ("5", "Vote to eliminate Player5"), ("14", "Abstain")),
+        **record,
+    )
+    assert player.choose_action(state, WEREWOLF).action.action_id == "1"
+    evidence = provider.prompt(1)["table_evidence"]
+    assert evidence["lone_wolf_report_at_parity_risk"] == {"speaker": 5, "target": 1}

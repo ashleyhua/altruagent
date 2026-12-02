@@ -22,6 +22,14 @@ from examples import smoke_agent
 from .base import Choice, InvalidChoice, object_schema
 
 
+def _species_list(value, size, eligible):
+    return (
+        isinstance(value, list) and len(value) == size
+        and all(isinstance(species, str) and species in eligible for species in value)
+        and len(set(value)) == size
+    )
+
+
 def lineup_choice(action: LegalAction, state: GameState) -> Choice:
     fallback = smoke_agent.choose_action(state, None)  # validates the template
     template = action.input["action"]
@@ -30,9 +38,9 @@ def lineup_choice(action: LegalAction, state: GameState) -> Choice:
 
     def build(answer: dict) -> dict:
         bring, leads = answer.get("bring"), answer.get("leads")
-        if not isinstance(bring, list) or len(bring) != 4 or len(set(bring)) != 4 or not set(bring) <= set(roster):
+        if not _species_list(bring, 4, roster):
             raise InvalidChoice(f"bring must be 4 different species from the roster {roster}, got {bring!r}")
-        if not isinstance(leads, list) or len(leads) != 2 or len(set(leads)) != 2 or not set(leads) <= set(bring):
+        if not _species_list(leads, 2, bring):
             raise InvalidChoice(f"leads must be 2 different species from bring {bring}, got {leads!r}")
         return {"type": "select_lineup", "bring": list(bring), "leads": list(leads)}
 
@@ -112,7 +120,7 @@ def doubles_choice(action: LegalAction, state: GameState) -> Choice:
         choice = {"type": "move", "move_id": option["move_id"]}
         targets = option.get("targets") or []
         if targets:
-            if isinstance(target, bool) or target not in targets:
+            if type(target) is not int or target not in targets:
                 raise InvalidChoice(
                     f"slot_{number}: target {target!r} is not legal for {option['move_id']}; choose one of {targets}"
                 )

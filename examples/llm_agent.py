@@ -239,9 +239,15 @@ class LLMAgent:
 
     # -- shared ---------------------------------------------------------------------
 
+    def _system_prompt(self, context: DecisionContext) -> str:
+        return _SYSTEM_PROMPT
+
+    def _decision_budget(self, state: GameState, context: DecisionContext) -> float | None:
+        return _time_budget(state, context)
+
     def _ask(self, choice: Choice, state: GameState, context: DecisionContext, *, counter: str):
         messages = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": self._system_prompt(context)},
             {
                 "role": "user",
                 "content": json.dumps(
@@ -259,7 +265,7 @@ class LLMAgent:
                 ),
             },
         ]
-        budget = _time_budget(state, context)
+        budget = self._decision_budget(state, context)
         deadline = None if budget is None else self._clock() + budget
         for attempt in range(1, MAX_ATTEMPTS + 1):
             limit: dict = {}
@@ -273,6 +279,8 @@ class LLMAgent:
             setattr(self, counter, getattr(self, counter) + 1)
             try:
                 answer = self._provider.complete_structured(messages, choice.kind, choice.schema, **limit)
+                if not isinstance(answer, dict):
+                    raise InvalidChoice("Return one JSON object matching the decision schema.")
                 return choice.build(answer), answer
             except (ProviderError, InvalidChoice) as exc:
                 self._log(f"[llm] {choice.kind}: invalid model response (attempt {attempt}/{MAX_ATTEMPTS}): {exc}")
@@ -332,7 +340,7 @@ def _discrete_choice(legal_actions: list[LegalAction]) -> Choice:
 
     def build(answer: dict) -> LegalAction:
         choice = answer.get("action_id")
-        if choice not in by_id:
+        if not isinstance(choice, str) or choice not in by_id:
             raise InvalidChoice(f"action_id {choice!r} is not one of the legal action_ids {list(by_id)}")
         return by_id[choice]
 
@@ -355,13 +363,16 @@ def _message_choice(state: GameState, *, requests_left: int) -> Choice:
             return TERMINATE_MESSAGING
         if answer.get("decision") != "send":
             raise InvalidChoice(f"decision must be 'send' or 'end', got {answer.get('decision')!r}")
-        text = " ".join(str(answer.get("message") or "").split()[:MESSAGE_WORD_LIMIT])[:MESSAGE_CHAR_LIMIT]
+        body = answer.get("message")
+        if not isinstance(body, str):
+            raise InvalidChoice("A chat message must be text.")
+        text = " ".join(body.split()[:MESSAGE_WORD_LIMIT])[:MESSAGE_CHAR_LIMIT]
         if not text:
             raise InvalidChoice("a 'send' decision needs a non-empty message")
         recipient = answer.get("recipient")
         if recipient is None:
             return SendMessage(text)
-        if isinstance(recipient, bool) or recipient not in recipients:
+        if type(recipient) is not int or recipient not in recipients:
             raise InvalidChoice(f"recipient must be null (everyone) or one of {recipients}, got {recipient!r}")
         return SendMessage(text, [recipient])
 
